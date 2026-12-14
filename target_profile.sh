@@ -16,7 +16,7 @@
 # export TMPDIR=~/tmp
 module load nvhpc llvm kokkos
 
-genaspen_dir="/home/gmcle/genaspen"
+genaspen_dir="/home/gmcle/genaspen" # BRANDON: CHANGE THIS TO WHEREVER YOU WANT TO STORE THE PROFILES
 out_dir="$genaspen_dir/kernels/lammps"
 
 # use the freshly built binary, not the (possibly stale) installed lmp in PATH
