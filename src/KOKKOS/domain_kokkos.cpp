@@ -255,6 +255,13 @@ struct DomainPBCFunctor {
   double h_rate[6];
   int xperiodic,yperiodic,zperiodic;
 
+  // OPTIMIZATION switches (LMP_KK_PBC_MEM / LMP_KK_PBC_UNROLL; precision does
+  // not apply: an FP32 box test would wrap the wrong atoms)
+  //  memory: x(i,:) is read once; atoms that stay inside the box (nearly all
+  //          of them) return before the image/mask/v accesses
+  //  unroll: LMP_KK_UNROLL atoms per work item, strided by _nwork
+  int _opt_mem,_opt_unroll,_n,_nwork;
+
   DomainPBCFunctor(double* _lo, double* _hi, double* _period,
                    DAT::ttransform_kkfloat_1d_3_lr _x, DAT::ttransform_kkfloat_1d_3 _v,
                    DAT::tdual_int_1d _mask, DAT::tdual_imageint_1d _image,
@@ -268,14 +275,47 @@ struct DomainPBCFunctor {
       lo_kk[d] = bound_up(_lo[d]);
       hi_kk[d] = bound_up(_hi[d]);
     }
+    _opt_mem = kk_envflag("LMP_KK_PBC_MEM");
+    _opt_unroll = kk_envflag("LMP_KK_PBC_UNROLL");
+    _n = _nwork = 0;
     period[0]=_period[0]; period[1]=_period[1]; period[2]=_period[2];
     h_rate[0]=_h_rate[0]; h_rate[1]=_h_rate[1]; h_rate[2]=_h_rate[2];
     h_rate[3]=_h_rate[3]; h_rate[4]=_h_rate[4]; h_rate[5]=_h_rate[5];
   }
 
+  // launch over the n owned atoms
+  void launch(const int n) {
+    _n = n;
+    _nwork = _opt_unroll ? (n + LMP_KK_UNROLL - 1) / LMP_KK_UNROLL : n;
+    Kokkos::parallel_for(_nwork, *this);
+  }
+
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (const int &i) const {
+  void operator() (const int &w) const {
+    if (!_opt_mem && !_opt_unroll) { item(w); return; }
+    LMP_KK_PRAGMA_UNROLL
+    for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+      if (!_opt_unroll && u > 0) break;
+      const int i = w + u*_nwork;
+      if (i >= _n) break;
+      if (_opt_mem) {
+        const KK_FLOAT x0 = x(i,0);
+        const KK_FLOAT x1 = x(i,1);
+        const KK_FLOAT x2 = x(i,2);
+        const bool outside =
+          (PERIODIC && xperiodic && (x0 < lo_kk[0] || x0 >= hi_kk[0])) ||
+          (PERIODIC && yperiodic && (x1 < lo_kk[1] || x1 >= hi_kk[1])) ||
+          (PERIODIC && zperiodic && (x2 < lo_kk[2] || x2 >= hi_kk[2]));
+        if (!outside) continue;
+      }
+      item(i);
+    }
+  }
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item(const int i) const {
     if (PERIODIC && xperiodic) {
       if (x(i,0) < lo_kk[0]) {
         x(i,0) += static_cast<KK_FLOAT>(period[0]);
@@ -430,13 +470,13 @@ void DomainKokkos::pbc()
         f(lo,hi,period,
           atomKK->k_x,atomKK->k_v,atomKK->k_mask,atomKK->k_image,
           deform_groupbit,h_rate,xperiodic,yperiodic,zperiodic);
-      Kokkos::parallel_for(nlocal,f);
+      f.launch(nlocal);
     } else {
       DomainPBCFunctor<LMPDeviceType,1,0>
         f(lo,hi,period,
           atomKK->k_x,atomKK->k_v,atomKK->k_mask,atomKK->k_image,
           deform_groupbit,h_rate,xperiodic,yperiodic,zperiodic);
-      Kokkos::parallel_for(nlocal,f);
+      f.launch(nlocal);
     }
   } else {
     if (deform_vremap) {
@@ -444,13 +484,13 @@ void DomainKokkos::pbc()
         f(lo,hi,period,
           atomKK->k_x,atomKK->k_v,atomKK->k_mask,atomKK->k_image,
           deform_groupbit,h_rate,xperiodic,yperiodic,zperiodic);
-      Kokkos::parallel_for(nlocal,f);
+      f.launch(nlocal);
     } else {
       DomainPBCFunctor<LMPDeviceType,0,0>
         f(lo,hi,period,
           atomKK->k_x,atomKK->k_v,atomKK->k_mask,atomKK->k_image,
           deform_groupbit,h_rate,xperiodic,yperiodic,zperiodic);
-      Kokkos::parallel_for(nlocal,f);
+      f.launch(nlocal);
     }
   }
 

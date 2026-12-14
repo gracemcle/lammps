@@ -263,6 +263,21 @@ class NeighborKokkosExecute
   // GRANULAR required member variables
   const double skin;
 
+  // optimization switches for build_ItemGPU(), set by NPairKokkos::build()
+  // from the environment; they select the OPT template argument of
+  // NPairKokkosBuildFunctor, so OPT = 0 compiles the original kernel unchanged:
+  //   bit 0 NBUILD_OPT_SINGLE (memory, LMP_KK_NBUILD_MEM): one atom type, so no
+  //         per-pair type read from shared memory and no cutoff table lookup
+  //   bit 1 NBUILD_OPT_FLOAT (precision, LMP_KK_NBUILD_FLOAT): squared distance
+  //         and cutoff test in FP32 (coordinate differences formed in FP64)
+  //   bit 2 NBUILD_OPT_UNROLL (unrolling, LMP_KK_NBUILD_UNROLL): 16 instead of 8
+  //         bin entries per unrolled pass
+
+  static constexpr int NBUILD_OPT_SINGLE = 1;
+  static constexpr int NBUILD_OPT_FLOAT = 2;
+  static constexpr int NBUILD_OPT_UNROLL = 4;
+  int opt_bits = 0;
+
   NeighborKokkosExecute(
                         const NeighListKokkos<DeviceType> &_neigh_list,
                         const typename AT::t_kkfloat_2d_randomread &_cutneighsq,
@@ -354,7 +369,7 @@ class NeighborKokkosExecute
   void build_ItemSize(const int &i) const;
 
 #ifdef LMP_KOKKOS_GPU
-  template<int HalfNeigh, int Newton, int Tri>
+  template<int HalfNeigh, int Newton, int Tri, int OPT = 0>
   LAMMPS_DEVICE_FUNCTION inline
   void build_ItemGPU(typename Kokkos::TeamPolicy<DeviceType>::member_type dev,
                      size_t sharedsize) const;
@@ -426,7 +441,7 @@ class NeighborKokkosExecute
 
 };
 
-template<class DeviceType, int HALF_NEIGH, int NEWTON, int TRI>
+template<class DeviceType, int HALF_NEIGH, int NEWTON, int TRI, int OPT = 0>
 struct NPairKokkosBuildFunctor {
   typedef DeviceType device_type;
 
@@ -445,14 +460,14 @@ struct NPairKokkosBuildFunctor {
 #ifdef LMP_KOKKOS_GPU
   LAMMPS_DEVICE_FUNCTION inline
   void operator() (typename Kokkos::TeamPolicy<DeviceType>::member_type dev) const {
-    c.template build_ItemGPU<HALF_NEIGH,NEWTON,TRI>(dev, sharedsize);
+    c.template build_ItemGPU<HALF_NEIGH,NEWTON,TRI,OPT>(dev, sharedsize);
   }
   size_t team_shmem_size(const int team_size) const { (void) team_size; return sharedsize; }
 #endif
 };
 
-template<int HALF_NEIGH, int NEWTON, int TRI>
-struct NPairKokkosBuildFunctor<LMPHostType,HALF_NEIGH,NEWTON,TRI> {
+template<int HALF_NEIGH, int NEWTON, int TRI, int OPT>
+struct NPairKokkosBuildFunctor<LMPHostType,HALF_NEIGH,NEWTON,TRI,OPT> {
   typedef LMPHostType device_type;
 
   const NeighborKokkosExecute<LMPHostType> c;

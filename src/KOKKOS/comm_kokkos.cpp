@@ -128,6 +128,29 @@ void CommKokkos::init()
   reverse_comm_on_host = lmp->kokkos->reverse_comm_on_host;
 
   CommBrick::init();
+
+  // sanity check: report which optimization switches of the neighbor, comm,
+  // atom-vec and domain kernels are set (fix nve, compute temp, and pair
+  // lj/cut report their own switches)
+
+  if (me == 0) {
+    static const char *const switches[] = {
+      "LMP_KK_NBUILD_MEM", "LMP_KK_NBUILD_FLOAT", "LMP_KK_NBUILD_UNROLL",
+      "LMP_KK_PACKCOMM_MEM", "LMP_KK_PACKCOMM_UNROLL",
+      "LMP_KK_BORDER_MEM", "LMP_KK_BORDER_UNROLL",
+      "LMP_KK_BIN_UNROLL", "LMP_KK_MAXNEIGH_MEM", "LMP_KK_MAXNEIGH_UNROLL",
+      "LMP_KK_EXCHANGE_UNROLL", "LMP_KK_PACKBORDER_MEM", "LMP_KK_PACKBORDER_UNROLL",
+      "LMP_KK_UNPACKBORDER_MEM", "LMP_KK_UNPACKBORDER_UNROLL",
+      "LMP_KK_PBC_MEM", "LMP_KK_PBC_UNROLL"};
+    std::string active;
+    for (const char *name : switches)
+      if (kk_envflag(name)) active += std::string(" ") + name;
+    if (!active.empty()) {
+      utils::logmesg(lmp, "KOKKOS OPT neighbor/comm/domain kernels:{}\n", active);
+      if (kk_envflag("LMP_KK_NBUILD_MEM") && (atom->ntypes > 1))
+        utils::logmesg(lmp, "KOKKOS OPT LMP_KK_NBUILD_MEM [INACTIVE: ntypes > 1]\n");
+    }
+  }
 }
 
 /* ----------------------------------------------------------------------
@@ -1070,6 +1093,13 @@ struct BuildExchangeListFunctor {
   typename AT::t_int_1d _sendlist_bonus;
   typename AT::t_int_1d _bonus_flags;
 
+  // OPTIMIZATION switch LMP_KK_EXCHANGE_UNROLL: LMP_KK_UNROLL atoms per work
+  // item, strided by _nwork; without bonus data the leaving atoms of a work
+  // item are stored after ONE atomic add.  No memory switch (x(i,dim) is the
+  // only per-atom read) and no precision switch (the test decides which atoms
+  // migrate to another proc, so it must stay in FP64).
+  int _opt_unroll,_nwork;
+
 
   BuildExchangeListFunctor(
       const DAT::ttransform_kkfloat_1d_3_lr x,
@@ -1085,11 +1115,61 @@ struct BuildExchangeListFunctor {
                 _nsend(nsend.template view<DeviceType>()),
                 _sendlist(sendlist.template view<DeviceType>()),
                 _sendlist_bonus(sendlist_bonus.template view<DeviceType>()),
-                _bonus_flags(bonus_flags.template view<DeviceType>()) { }
+                _bonus_flags(bonus_flags.template view<DeviceType>()) {
+    _opt_unroll = kk_envflag("LMP_KK_EXCHANGE_UNROLL");
+    _nwork = 0;
+  }
+
+  // launch over the nlocal atoms
+  void launch() {
+    _nwork = _opt_unroll ? (_nlocal + LMP_KK_UNROLL - 1) / LMP_KK_UNROLL : _nlocal;
+    Kokkos::parallel_for(_nwork,*this);
+  }
+
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (int i) const {
+  void operator() (int w) const {
+    if (!_opt_unroll) { item(w); return; }
+
+    if (BONUS_FLAG) {
+      LMP_KK_PRAGMA_UNROLL
+      for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+        const int i = w + u*_nwork;
+        if (i < _nlocal) item(i);
+      }
+    } else {
+      // bit u set = atom w + u*_nwork leaves (a bit mask stays in a register,
+      // an indexed local array would be placed in slow local memory)
+      unsigned int hits = 0;
+      int nhit = 0;
+      LMP_KK_PRAGMA_UNROLL
+      for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+        const int i = w + u*_nwork;
+        if (i < _nlocal) {
+          const double xi = static_cast<double>(_x(i,_dim));
+          if (xi < _lo || xi >= _hi) {
+            hits |= (1U << u);
+            nhit++;
+          }
+        }
+      }
+      if (nhit) {
+        int pos = Kokkos::atomic_fetch_add(&_nsend(0),nhit);
+        LMP_KK_PRAGMA_UNROLL
+        for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+          if (hits & (1U << u)) {
+            if (pos < (int)_sendlist.extent(0)) _sendlist(pos) = w + u*_nwork;
+            pos++;
+          }
+        }
+      }
+    }
+  }
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item(int i) const {
     if (static_cast<double>(_x(i,_dim)) < _lo || static_cast<double>(_x(i,_dim)) >= _hi) {
       const int mysend = Kokkos::atomic_fetch_add(&_nsend(0),1);
       if (mysend < (int)_sendlist.extent(0))
@@ -1195,13 +1275,13 @@ void CommKokkos::exchange_device()
             f(atomKK->k_x,k_exchange_sendlist,k_count,
               k_exchange_sendlist_bonus,k_bonus_flags,
               nlocal,dim,lo,hi);
-          Kokkos::parallel_for(nlocal,f);
+          f.launch();
         } else {
           BuildExchangeListFunctor<DeviceType,0>
             f(atomKK->k_x,k_exchange_sendlist,k_count,
               k_exchange_sendlist_bonus,k_bonus_flags,
               nlocal,dim,lo,hi);
-          Kokkos::parallel_for(nlocal,f);
+          f.launch();
         }
         k_exchange_sendlist.modify<DeviceType>();
         k_count.modify<DeviceType>();
@@ -1532,6 +1612,15 @@ struct BuildBorderListFunctor {
   typename AT::t_int_2d_lr sendlist;
   typename AT::t_int_scalar nsend;
 
+  // OPTIMIZATION switches (precision does not apply: the slab test decides
+  // which atoms become ghosts, so it must stay in FP64)
+  //  LMP_KK_BORDER_MEM:    x(i,dim) is read once; the slab test result is kept
+  //                        in a per-thread bit mask for the store pass
+  //  LMP_KK_BORDER_UNROLL: borders_device() launches LMP_KK_UNROLL times fewer
+  //                        teams, so each thread tests LMP_KK_UNROLL atoms, and
+  //                        both loops are unrolled by 4
+  int opt_mem,opt_unroll;
+
   BuildBorderListFunctor(DAT::ttransform_kkfloat_1d_3_lr _x,
                          DAT::tdual_int_2d_lr _sendlist,
                          DAT::tdual_int_scalar _nsend,int _nfirst,
@@ -1541,7 +1630,10 @@ struct BuildBorderListFunctor {
     lo(_lo),hi(_hi),x(_x.template view<DeviceType>()),iswap(_iswap),
     maxsendlist(_maxsendlist),nfirst(_nfirst),nlast(_nlast),dim(_dim),
     sendlist(_sendlist.template view<DeviceType>()),
-    nsend(_nsend.template view<DeviceType>()) {}
+    nsend(_nsend.template view<DeviceType>()) {
+    opt_mem = kk_envflag("LMP_KK_BORDER_MEM");
+    opt_unroll = kk_envflag("LMP_KK_BORDER_UNROLL");
+  }
 
 
 // NOLINTNEXTLINE
@@ -1551,6 +1643,12 @@ struct BuildBorderListFunctor {
                        dev.league_size());
     const int teamstart = chunk*dev.league_rank() + nfirst;
     const int teamend = (teamstart + chunk) < nlast?(teamstart + chunk):nlast;
+
+    if (opt_mem || opt_unroll) {
+      operator_opt(dev,teamstart,teamend);
+      return;
+    }
+
     int mysend = 0;
     for (int i=teamstart + dev.team_rank(); i<teamend; i+=dev.team_size()) {
       if (static_cast<double>(x(i,dim)) >= lo && static_cast<double>(x(i,dim)) <= hi) mysend++;
@@ -1563,6 +1661,61 @@ struct BuildBorderListFunctor {
         if (static_cast<double>(x(i,dim)) >= lo && static_cast<double>(x(i,dim)) <= hi) {
           sendlist(iswap,mysend++) = i;
         }
+      }
+    }
+  }
+
+  // same algorithm as operator() with the optimization switches applied
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void operator_opt(const typename Kokkos::TeamPolicy<DeviceType>::member_type &dev,
+                    const int teamstart, const int teamend) const {
+    const int start = teamstart + dev.team_rank();
+    const int stride = dev.team_size();
+    const int niter = (start < teamend) ? (teamend - start + stride - 1) / stride : 0;
+
+    // the bit mask holds the test result of up to 64 iterations per thread
+
+    const bool cache = opt_mem && (niter <= 64);
+    uint64_t hits = 0;
+    int mysend = 0;
+
+    auto count_one = [&](const int k) {
+      const double xi = static_cast<double>(x(start + k*stride,dim));
+      const bool hit = (xi >= lo && xi <= hi);
+      mysend += hit ? 1 : 0;
+      if (cache && hit) hits |= (static_cast<uint64_t>(1) << k);
+    };
+
+    if (opt_unroll) {
+      #pragma unroll 4
+      for (int k = 0; k < niter; k++) count_one(k);
+    } else {
+      for (int k = 0; k < niter; k++) count_one(k);
+    }
+
+    const int my_store_pos = dev.team_scan(mysend,&nsend());
+
+    if (my_store_pos+mysend < maxsendlist) {
+      int pos = my_store_pos;
+
+      auto store_one = [&](const int k) {
+        const int i = start + k*stride;
+        bool hit;
+        if (cache) {
+          hit = (hits >> k) & 1;
+        } else {
+          const double xi = static_cast<double>(x(i,dim));
+          hit = (xi >= lo && xi <= hi);
+        }
+        if (hit) sendlist(iswap,pos++) = i;
+      };
+
+      if (opt_unroll) {
+        #pragma unroll 4
+        for (int k = 0; k < niter; k++) store_one(k);
+      } else {
+        for (int k = 0; k < niter; k++) store_one(k);
       }
     }
   }
@@ -1588,6 +1741,9 @@ void CommKokkos::borders_device() {
   int team_size = 1;
   if (exec_space == Device)
     team_size = 128;
+
+  // OPTIMIZATION (LMP_KK_BORDER_UNROLL): LMP_KK_UNROLL atoms per thread
+  const int atoms_per_team = team_size * (kk_envflag("LMP_KK_BORDER_UNROLL") ? LMP_KK_UNROLL : 1);
 
   // do swaps over all 3 dimensions
 
@@ -1641,7 +1797,7 @@ void CommKokkos::borders_device() {
 
             BuildBorderListFunctor<DeviceType> f(atomKK->k_x,k_sendlist,
                 k_total_send,nfirst,nlast,dim,lo,hi,iswap,maxsendlist[iswap]);
-            Kokkos::TeamPolicy<DeviceType> config((nlast-nfirst+team_size-1)/team_size,team_size);
+            Kokkos::TeamPolicy<DeviceType> config((nlast-nfirst+atoms_per_team-1)/atoms_per_team,team_size);
             Kokkos::parallel_for(config,f);
 
             k_total_send.template modify<DeviceType>();
@@ -1658,7 +1814,7 @@ void CommKokkos::borders_device() {
 
               BuildBorderListFunctor<DeviceType> f(atomKK->k_x,k_sendlist,
                   k_total_send,nfirst,nlast,dim,lo,hi,iswap,maxsendlist[iswap]);
-              Kokkos::TeamPolicy<DeviceType> config((nlast-nfirst+team_size-1)/team_size,team_size);
+              Kokkos::TeamPolicy<DeviceType> config((nlast-nfirst+atoms_per_team-1)/atoms_per_team,team_size);
               Kokkos::parallel_for(config,f);
 
               k_total_send.template modify<DeviceType>();

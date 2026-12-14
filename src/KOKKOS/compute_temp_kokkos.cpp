@@ -21,6 +21,14 @@
 #include "force.h"
 #include "update.h"
 
+#include <cstdlib>
+
+#if defined(__CUDA_ARCH__) || defined(__NVCOMPILER) || defined(__HIP_DEVICE_COMPILE__)
+#define LMP_KK_TEMP_PRAGMA_UNROLL _Pragma("unroll")
+#else
+#define LMP_KK_TEMP_PRAGMA_UNROLL
+#endif
+
 using namespace LAMMPS_NS;
 
 /* ---------------------------------------------------------------------- */
@@ -35,6 +43,25 @@ ComputeTempKokkos<DeviceType>::ComputeTempKokkos(LAMMPS *lmp, int narg, char **a
 
   datamask_read = V_MASK | MASK_MASK | RMASS_MASK | TYPE_MASK;
   datamask_modify = EMPTY_MASK;
+
+  // OPTIMIZATION toggles (any combination, all default off):
+  //   LMP_KK_TEMP_COALESCED=1  memory:    one work element per (atom,dim) component
+  //   LMP_KK_TEMP_FLOAT=1      precision: per-element KE term in FP32 (sum stays FP64)
+  //   LMP_KK_TEMP_UNROLL=1     unrolling: TEMP_UNROLL elements per work item
+  auto envflag = [](const char *name) {
+    const char *env = std::getenv(name);
+    return (env && std::atoi(env) != 0) ? 1 : 0;
+  };
+  coalesced_flag = envflag("LMP_KK_TEMP_COALESCED");
+  float_flag = envflag("LMP_KK_TEMP_FLOAT");
+  unroll_flag = envflag("LMP_KK_TEMP_UNROLL");
+  nlocal_kk = nwork_kk = 0;
+
+  // sanity check: report which optimizations are active
+  if ((coalesced_flag || float_flag || unroll_flag) && comm->me == 0)
+    utils::logmesg(lmp, "KOKKOS OPT compute {} ({}): memory(coalesced)={} precision(float)={} unroll={}\n",
+                   style, (execution_space == Device) ? "device" : "host",
+                   coalesced_flag, float_flag, unroll_flag);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -60,7 +87,29 @@ double ComputeTempKokkos<DeviceType>::compute_scalar()
   CTEMP t_kk;
 
   copymode = 1;
-  if (atomKK->rmass)
+  if (coalesced_flag || float_flag || unroll_flag) {
+    // optimized path: OPT = 4 | coalesced | unroll<<1 (precision is a uniform runtime branch)
+    const int nelem = coalesced_flag ? 3*nlocal : nlocal;
+    const int nunroll = unroll_flag ? TEMP_UNROLL : 1;
+    nlocal_kk = nlocal;
+    nwork_kk = (nelem + nunroll - 1) / nunroll;
+    const int opt = 4 | coalesced_flag | (unroll_flag << 1);
+    if (atomKK->rmass) {
+      switch (opt) {
+      case 4: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1,4> >(0,nwork_kk),*this,t_kk); break;
+      case 5: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1,5> >(0,nwork_kk),*this,t_kk); break;
+      case 6: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1,6> >(0,nwork_kk),*this,t_kk); break;
+      default: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1,7> >(0,nwork_kk),*this,t_kk); break;
+      }
+    } else {
+      switch (opt) {
+      case 4: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0,4> >(0,nwork_kk),*this,t_kk); break;
+      case 5: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0,5> >(0,nwork_kk),*this,t_kk); break;
+      case 6: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0,6> >(0,nwork_kk),*this,t_kk); break;
+      default: Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0,7> >(0,nwork_kk),*this,t_kk); break;
+      }
+    }
+  } else if (atomKK->rmass)
     Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<1> >(0,nlocal),*this,t_kk);
   else
     Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType, TagComputeTempScalar<0> >(0,nlocal),*this,t_kk);
@@ -78,17 +127,65 @@ double ComputeTempKokkos<DeviceType>::compute_scalar()
 }
 
 template<class DeviceType>
-template<int RMASS>
+template<int RMASS, int OPT>
 // NOLINTNEXTLINE
 KOKKOS_INLINE_FUNCTION
-void ComputeTempKokkos<DeviceType>::operator()(TagComputeTempScalar<RMASS>, const int &i, CTEMP& t_kk) const {
-  if (RMASS) {
-    if (mask[i] & groupbit)
-      t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) * rmass[i]);
+void ComputeTempKokkos<DeviceType>::operator()(TagComputeTempScalar<RMASS,OPT>, const int &ii, CTEMP& t_kk) const {
+  if constexpr (OPT == 0) {
+    // original kernel
+    const int i = ii;
+    if (RMASS) {
+      if (mask[i] & groupbit)
+        t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) * rmass[i]);
+    } else {
+      if (mask[i] & groupbit)
+        t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) *
+          mass[type[i]]);
+    }
   } else {
-    if (mask[i] & groupbit)
-      t_kk.t0 += static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) *
-        mass[type[i]]);
+    // optimized kernel
+    //  COALESCED: element e is component e%3 of atom e/3 -> a warp reads 32
+    //             consecutive doubles of the AoS v array (fully coalesced)
+    //  UNROLL:    elements ii, ii+nwork, ... (still coalesced across the warp)
+    //             with independent register accumulators (ILP)
+    //  float_flag: per-element term evaluated in FP32, accumulated in FP64
+    constexpr int COALESCED = OPT & 1;
+    constexpr int UNROLL = (OPT & 2) ? TEMP_UNROLL : 1;
+    const int nelem = COALESCED ? 3*nlocal_kk : nlocal_kk;
+    double acc[UNROLL];
+    LMP_KK_TEMP_PRAGMA_UNROLL
+    for (int u = 0; u < UNROLL; ++u) {
+      const int e = ii + u*nwork_kk;
+      acc[u] = 0.0;
+      if (e < nelem) {
+        const int i = COALESCED ? e / 3 : e;
+        if (mask[i] & groupbit) {
+          const KK_FLOAT m = RMASS ? rmass[i] : mass[type[i]];
+          if (COALESCED) {
+            const KK_FLOAT vc = v(i, e - 3*i);
+            if (float_flag) {
+              const float vf = static_cast<float>(vc);
+              acc[u] = static_cast<double>(vf*vf*static_cast<float>(m));
+            } else {
+              acc[u] = static_cast<double>(vc*vc*m);
+            }
+          } else {
+            if (float_flag) {
+              const float vx = static_cast<float>(v(i,0));
+              const float vy = static_cast<float>(v(i,1));
+              const float vz = static_cast<float>(v(i,2));
+              acc[u] = static_cast<double>((vx*vx + vy*vy + vz*vz) * static_cast<float>(m));
+            } else {
+              acc[u] = static_cast<double>((v(i,0)*v(i,0) + v(i,1)*v(i,1) + v(i,2)*v(i,2)) * m);
+            }
+          }
+        }
+      }
+    }
+    double sum = 0.0;
+    LMP_KK_TEMP_PRAGMA_UNROLL
+    for (int u = 0; u < UNROLL; ++u) sum += acc[u];
+    t_kk.t0 += sum;
   }
 }
 

@@ -206,6 +206,18 @@ void NPairKokkos<DeviceType,HALF,NEWTON,GHOST,TRI,SIZE>::build(NeighList *list_)
          domain->xprd_half,domain->yprd_half,domain->zprd_half,
          skin,d_resize,h_resize,d_new_maxneighs,h_new_maxneighs);
 
+  // OPTIMIZATION switches for the GPU team kernel (see NeighborKokkosExecute)
+  // the memory switch needs a single atom type; the flat (non-team) fallback
+  // ignores all of them
+
+  data.opt_bits = 0;
+  if (kk_envflag("LMP_KK_NBUILD_MEM") && atom->ntypes == 1)
+    data.opt_bits |= NeighborKokkosExecute<DeviceType>::NBUILD_OPT_SINGLE;
+  if (kk_envflag("LMP_KK_NBUILD_FLOAT"))
+    data.opt_bits |= NeighborKokkosExecute<DeviceType>::NBUILD_OPT_FLOAT;
+  if (kk_envflag("LMP_KK_NBUILD_UNROLL"))
+    data.opt_bits |= NeighborKokkosExecute<DeviceType>::NBUILD_OPT_UNROLL;
+
   k_cutneighsq.sync<DeviceType>();
   k_cutneighghostsq.sync<DeviceType>();
   k_ex1_type.sync<DeviceType>();
@@ -314,24 +326,38 @@ void NPairKokkos<DeviceType,HALF,NEWTON,GHOST,TRI,SIZE>::build(NeighList *list_)
         Kokkos::parallel_for(nall, f);
 #endif
       } else {
-        NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI> f(data,atoms_per_bin * 6 * sizeof(double) * factor);
+        auto launch_build = [&](auto f) {
 #ifdef LMP_KOKKOS_GPU
-        if (ExecutionSpaceFromDevice<DeviceType>::space == Device) {
-          int team_size = atoms_per_bin*factor;
-          int team_size_max = Kokkos::TeamPolicy<DeviceType>(team_size,Kokkos::AUTO).team_size_max(f,Kokkos::ParallelForTag());
-          if (team_size <= team_size_max && nbor_chunk_size == 0) {
-            Kokkos::TeamPolicy<DeviceType> config((mbins+factor-1)/factor,team_size);
-            Kokkos::parallel_for(config, f);
-          } else { // fall back to flat method
-            f.sharedsize = 0;
-            Kokkos::RangePolicy<DeviceType > config(0,nall,Kokkos::ChunkSize(nbor_chunk_size));
-            Kokkos::parallel_for(config, f);
-          }
-        } else
-          Kokkos::parallel_for(nall, f);
+          if (ExecutionSpaceFromDevice<DeviceType>::space == Device) {
+            int team_size = atoms_per_bin*factor;
+            int team_size_max = Kokkos::TeamPolicy<DeviceType>(team_size,Kokkos::AUTO).team_size_max(f,Kokkos::ParallelForTag());
+            if (team_size <= team_size_max && nbor_chunk_size == 0) {
+              Kokkos::TeamPolicy<DeviceType> config((mbins+factor-1)/factor,team_size);
+              Kokkos::parallel_for(config, f);
+            } else { // fall back to flat method
+              f.sharedsize = 0;
+              Kokkos::RangePolicy<DeviceType > config(0,nall,Kokkos::ChunkSize(nbor_chunk_size));
+              Kokkos::parallel_for(config, f);
+            }
+          } else
+            Kokkos::parallel_for(nall, f);
 #else
-        Kokkos::parallel_for(nall, f);
+          Kokkos::parallel_for(nall, f);
 #endif
+        };
+
+        const size_t sharedsize = atoms_per_bin * 6 * sizeof(double) * factor;
+        const int opt = (ExecutionSpaceFromDevice<DeviceType>::space == Device) ? data.opt_bits : 0;
+        switch (opt) {
+        case 0: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,0>(data,sharedsize)); break;
+        case 1: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,1>(data,sharedsize)); break;
+        case 2: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,2>(data,sharedsize)); break;
+        case 3: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,3>(data,sharedsize)); break;
+        case 4: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,4>(data,sharedsize)); break;
+        case 5: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,5>(data,sharedsize)); break;
+        case 6: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,6>(data,sharedsize)); break;
+        default: launch_build(NPairKokkosBuildFunctor<DeviceType,HALF,NEWTON,TRI,7>(data,sharedsize)); break;
+        }
       }
     }
     Kokkos::deep_copy(h_scalars, d_scalars);
@@ -618,11 +644,15 @@ __device__ __forceinline__ int __syncthreads_count(int predicate) {
 #endif
 
 #ifdef LMP_KOKKOS_GPU
-template<class DeviceType> template<int HalfNeigh,int Newton,int Tri>
+template<class DeviceType> template<int HalfNeigh,int Newton,int Tri,int OPT>
 LAMMPS_DEVICE_FUNCTION inline
 void NeighborKokkosExecute<DeviceType>::build_ItemGPU(typename Kokkos::TeamPolicy<DeviceType>::member_type dev,
                                                       size_t sharedsize) const
 {
+  constexpr bool SINGLE = (OPT & NBUILD_OPT_SINGLE) != 0;
+  constexpr bool FLOAT = (OPT & NBUILD_OPT_FLOAT) != 0;
+  constexpr bool UNROLL = (OPT & NBUILD_OPT_UNROLL) != 0;
+
   auto* sharedmem = static_cast<double *>(dev.team_shmem().get_shmem(sharedsize));
 
   // loop over atoms in i's bin
@@ -655,6 +685,9 @@ void NeighborKokkosExecute<DeviceType>::build_ItemGPU(typename Kokkos::TeamPolic
     const int index = (i >= 0 && i < nlocal) ? i : 0;
     const AtomNeighbors neighbors_i = neigh_transpose ?
     neigh_list.get_neighbors_transpose(index) : neigh_list.get_neighbors(index);
+
+    // SINGLE: the only type pair is (1,1), so the cutoff is loop invariant
+    [[maybe_unused]] const double cutsq_single = SINGLE ? static_cast<double>(cutneighsq(1,1)) : 0.0;
 
     if (i >= 0) {
       xtmp = x(i, 0);
@@ -764,75 +797,172 @@ void NeighborKokkosExecute<DeviceType>::build_ItemGPU(typename Kokkos::TeamPolic
 
       dev.team_barrier();
 
-      if (i >= 0 && i < nlocal) {
-        #pragma unroll 8
-        for (int m = 0; m < bincount_current; m++) {
-          const int j = other_id[m];
+      if constexpr (OPT == 0) {
+        if (i >= 0 && i < nlocal) {
+          #pragma unroll 8
+          for (int m = 0; m < bincount_current; m++) {
+            const int j = other_id[m];
 
-          if (HalfNeigh && !Newton && j <= i) continue;
-          if (!HalfNeigh && j == i) continue;
+            if (HalfNeigh && !Newton && j <= i) continue;
+            if (!HalfNeigh && j == i) continue;
 
-          // for triclinic, bin stencil is full in all 3 dims
-          // must use itag/jtag to eliminate half the I/J interactions
-          // cannot use I/J exact coord comparision
-          //   b/c transforming orthog -> lambda -> orthog for ghost atoms
-          //   with an added PBC offset can shift all 3 coords by epsilon
+            // for triclinic, bin stencil is full in all 3 dims
+            // must use itag/jtag to eliminate half the I/J interactions
+            // cannot use I/J exact coord comparision
+            //   b/c transforming orthog -> lambda -> orthog for ghost atoms
+            //   with an added PBC offset can shift all 3 coords by epsilon
 
-          if (HalfNeigh && Newton && Tri) {
-            if (j <= i) continue;
-            if (j >= nlocal) {
-              const tagint jtag = other_x[m + 4 * atoms_per_bin];
-              if (itag > jtag) {
-                if ((itag+jtag) % 2 == 0) continue;
-              } else if (itag < jtag) {
-                if ((itag+jtag) % 2 == 1) continue;
-              } else {
-                if (fabs(static_cast<double>(x(j,2))-ztmp) > delta) {
-                  if (static_cast<double>(x(j,2)) < ztmp) continue;
-                } else if (fabs(static_cast<double>(x(j,1))-ytmp) > delta) {
-                  if (static_cast<double>(x(j,1)) < ytmp) continue;
+            if (HalfNeigh && Newton && Tri) {
+              if (j <= i) continue;
+              if (j >= nlocal) {
+                const tagint jtag = other_x[m + 4 * atoms_per_bin];
+                if (itag > jtag) {
+                  if ((itag+jtag) % 2 == 0) continue;
+                } else if (itag < jtag) {
+                  if ((itag+jtag) % 2 == 1) continue;
                 } else {
-                  if (static_cast<double>(x(j,0)) < xtmp) continue;
+                  if (fabs(static_cast<double>(x(j,2))-ztmp) > delta) {
+                    if (static_cast<double>(x(j,2)) < ztmp) continue;
+                  } else if (fabs(static_cast<double>(x(j,1))-ytmp) > delta) {
+                    if (static_cast<double>(x(j,1)) < ytmp) continue;
+                  } else {
+                    if (static_cast<double>(x(j,0)) < xtmp) continue;
+                  }
                 }
               }
             }
-          }
 
-          const int jtype = other_x[m + 3 * atoms_per_bin];
-          if (exclude && exclusion(i,j,itype,jtype)) continue;
+            const int jtype = other_x[m + 3 * atoms_per_bin];
+            if (exclude && exclusion(i,j,itype,jtype)) continue;
 
-          const double delx = xtmp - other_x[m];
-          const double dely = ytmp - other_x[m + atoms_per_bin];
-          const double delz = ztmp - other_x[m + 2 * atoms_per_bin];
-          const double rsq = delx*delx + dely*dely + delz*delz;
+            const double delx = xtmp - other_x[m];
+            const double dely = ytmp - other_x[m + atoms_per_bin];
+            const double delz = ztmp - other_x[m + 2 * atoms_per_bin];
+            const double rsq = delx*delx + dely*dely + delz*delz;
 
-          if (rsq <= static_cast<double>(cutneighsq(itype,jtype))) {
-            if (molecular != Atom::ATOMIC) {
-              int which = 0;
-              if (!moltemplate)
-                which = NeighborKokkosExecute<DeviceType>::find_special(i,j);
-              /* else if (imol >= 0) */
-              /*   which = find_special(onemols[imol]->special[iatom], */
-              /*                        onemols[imol]->nspecial[iatom], */
-              /*                        tag[j]-tagprev); */
-              /* else which = 0; */
-              if (which == 0) {
-                if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
-                else n++;
-              } else if (minimum_image_check(delx,dely,delz)) {
+            if (rsq <= static_cast<double>(cutneighsq(itype,jtype))) {
+              if (molecular != Atom::ATOMIC) {
+                int which = 0;
+                if (!moltemplate)
+                  which = NeighborKokkosExecute<DeviceType>::find_special(i,j);
+                /* else if (imol >= 0) */
+                /*   which = find_special(onemols[imol]->special[iatom], */
+                /*                        onemols[imol]->nspecial[iatom], */
+                /*                        tag[j]-tagprev); */
+                /* else which = 0; */
+                if (which == 0) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
+                  else n++;
+                } else if (minimum_image_check(delx,dely,delz)) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
+                  else n++;
+                }
+                else if (which > 0) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j ^ (which << SBBITS);
+                  else n++;
+                }
+              } else {
                 if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
                 else n++;
               }
-              else if (which > 0) {
-                if (n < neigh_list.maxneighs) neighbors_i(n++) = j ^ (which << SBBITS);
-                else n++;
-              }
-            } else {
-              if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
-              else n++;
             }
-          }
 
+          }
+        }
+      } else {
+        if (i >= 0 && i < nlocal) {
+
+          // OPTIMIZED loop (OPT != 0, see NeighborKokkosExecute::opt_bits): same
+          // body as the original loop above, as a lambda so the unroll factor
+          // can differ; SINGLE skips the per-pair type read and the cutoff
+          // lookup, FLOAT does the squared distance and cutoff test in FP32
+
+          auto visit = [&](const int m) {
+            const int j = other_id[m];
+
+            if (HalfNeigh && !Newton && j <= i) return;
+            if (!HalfNeigh && j == i) return;
+
+            // for triclinic, bin stencil is full in all 3 dims
+            // must use itag/jtag to eliminate half the I/J interactions
+            // cannot use I/J exact coord comparision
+            //   b/c transforming orthog -> lambda -> orthog for ghost atoms
+            //   with an added PBC offset can shift all 3 coords by epsilon
+
+            if (HalfNeigh && Newton && Tri) {
+              if (j <= i) return;
+              if (j >= nlocal) {
+                const tagint jtag = other_x[m + 4 * atoms_per_bin];
+                if (itag > jtag) {
+                  if ((itag+jtag) % 2 == 0) return;
+                } else if (itag < jtag) {
+                  if ((itag+jtag) % 2 == 1) return;
+                } else {
+                  if (fabs(static_cast<double>(x(j,2))-ztmp) > delta) {
+                    if (static_cast<double>(x(j,2)) < ztmp) return;
+                  } else if (fabs(static_cast<double>(x(j,1))-ytmp) > delta) {
+                    if (static_cast<double>(x(j,1)) < ytmp) return;
+                  } else {
+                    if (static_cast<double>(x(j,0)) < xtmp) return;
+                  }
+                }
+              }
+            }
+
+            const int jtype = SINGLE ? itype : static_cast<int>(other_x[m + 3 * atoms_per_bin]);
+            if (exclude && exclusion(i,j,itype,jtype)) return;
+
+            const double delx = xtmp - other_x[m];
+            const double dely = ytmp - other_x[m + atoms_per_bin];
+            const double delz = ztmp - other_x[m + 2 * atoms_per_bin];
+
+            bool within;
+            if constexpr (FLOAT) {
+              const float fx = static_cast<float>(delx);
+              const float fy = static_cast<float>(dely);
+              const float fz = static_cast<float>(delz);
+              const float frsq = fx*fx + fy*fy + fz*fz;
+              within = frsq <= static_cast<float>(SINGLE ? cutsq_single : static_cast<double>(cutneighsq(itype,jtype)));
+            } else {
+              const double rsq = delx*delx + dely*dely + delz*delz;
+              within = rsq <= (SINGLE ? cutsq_single : static_cast<double>(cutneighsq(itype,jtype)));
+            }
+
+            if (within) {
+              if (molecular != Atom::ATOMIC) {
+                int which = 0;
+                if (!moltemplate)
+                  which = NeighborKokkosExecute<DeviceType>::find_special(i,j);
+                /* else if (imol >= 0) */
+                /*   which = find_special(onemols[imol]->special[iatom], */
+                /*                        onemols[imol]->nspecial[iatom], */
+                /*                        tag[j]-tagprev); */
+                /* else which = 0; */
+                if (which == 0) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
+                  else n++;
+                } else if (minimum_image_check(delx,dely,delz)) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
+                  else n++;
+                }
+                else if (which > 0) {
+                  if (n < neigh_list.maxneighs) neighbors_i(n++) = j ^ (which << SBBITS);
+                  else n++;
+                }
+              } else {
+                if (n < neigh_list.maxneighs) neighbors_i(n++) = j;
+                else n++;
+              }
+            }
+          };
+
+          if constexpr (UNROLL) {
+            #pragma unroll 16
+            for (int m = 0; m < bincount_current; m++) visit(m);
+          } else {
+            #pragma unroll 8
+            for (int m = 0; m < bincount_current; m++) visit(m);
+          }
         }
       }
       dev.team_barrier();

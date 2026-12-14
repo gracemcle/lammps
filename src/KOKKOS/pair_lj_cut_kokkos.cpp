@@ -16,6 +16,7 @@
 
 #include "atom_kokkos.h"
 #include "atom_masks.h"
+#include "comm.h"
 #include "error.h"
 #include "force.h"
 #include "kokkos.h"
@@ -25,6 +26,8 @@
 #include "respa.h"
 #include "tune_kokkos.h"
 #include "update.h"
+
+#include <cstdlib>
 
 using namespace LAMMPS_NS;
 
@@ -41,6 +44,19 @@ PairLJCutKokkos<DeviceType>::PairLJCutKokkos(LAMMPS *lmp) : PairLJCut(lmp)
   execution_space = ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read = X_MASK | F_MASK | TYPE_MASK | ENERGY_MASK | VIRIAL_MASK;
   datamask_modify = F_MASK | ENERGY_MASK | VIRIAL_MASK;
+
+  // OPTIMIZATION toggles (any combination, all default off):
+  //   LMP_KK_LJ_FLOAT=1   precision: FP32 per-pair LJ math
+  //   LMP_KK_LJ_MEM=1     memory:    skip type[j] gather with a single atom type
+  //   LMP_KK_LJ_UNROLL=1  unrolling: unrolled neighbor loops
+  auto envflag = [](const char *name) {
+    const char *env = std::getenv(name);
+    return (env && std::atoi(env) != 0) ? 1 : 0;
+  };
+  lj_float_flag = envflag("LMP_KK_LJ_FLOAT");
+  lj_mem_flag = envflag("LMP_KK_LJ_MEM");
+  lj_unroll_flag = envflag("LMP_KK_LJ_UNROLL");
+  lj_single_type = 0;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -102,6 +118,9 @@ void PairLJCutKokkos<DeviceType>::compute(int eflag_in, int vflag_in)
   special_lj[2] = static_cast<KK_FLOAT>(force->special_lj[2]);
   special_lj[3] = static_cast<KK_FLOAT>(force->special_lj[3]);
 
+  // OPTIMIZATION (memory): single-type fast path only valid with one atom type
+  lj_single_type = (lj_mem_flag && atom->ntypes == 1) ? 1 : 0;
+
   // loop over neighbors of my atoms
 
   copymode = 1;
@@ -142,6 +161,21 @@ KOKKOS_INLINE_FUNCTION
 KK_FLOAT PairLJCutKokkos<DeviceType>::
 compute_fpair(const KK_FLOAT &rsq, const int &, const int &, const int &itype, const int &jtype) const {
 
+  if (lj_float_flag) {
+    // reduced precision path (uniform branch: same for all threads)
+    float lj1f, lj2f;
+    if constexpr (STACKPARAMS) {
+      lj1f = static_cast<float>(m_params[itype][jtype].lj1);
+      lj2f = static_cast<float>(m_params[itype][jtype].lj2);
+    } else {
+      lj1f = static_cast<float>(params(itype,jtype).lj1);
+      lj2f = static_cast<float>(params(itype,jtype).lj2);
+    }
+    const float r2invf = 1.0f / static_cast<float>(rsq);
+    const float r6invf = r2invf*r2invf*r2invf;
+    return static_cast<KK_FLOAT>(r6invf * Kokkos::fma(lj1f, r6invf, -lj2f) * r2invf);
+  }
+
   const KK_FLOAT r2inv = static_cast<KK_FLOAT>(1.0) / rsq;
   const KK_FLOAT r6inv = r2inv*r2inv*r2inv;
 
@@ -164,6 +198,23 @@ template<bool STACKPARAMS, class Specialisation>
 KOKKOS_INLINE_FUNCTION
 KK_FLOAT PairLJCutKokkos<DeviceType>::
 compute_evdwl(const KK_FLOAT &rsq, const int &, const int &, const int &itype, const int &jtype) const {
+
+  if (lj_float_flag) {
+    // reduced precision path (uniform branch: same for all threads)
+    float lj3f, lj4f, offsetf;
+    if constexpr (STACKPARAMS) {
+      lj3f = static_cast<float>(m_params[itype][jtype].lj3);
+      lj4f = static_cast<float>(m_params[itype][jtype].lj4);
+      offsetf = static_cast<float>(m_params[itype][jtype].offset);
+    } else {
+      lj3f = static_cast<float>(params(itype,jtype).lj3);
+      lj4f = static_cast<float>(params(itype,jtype).lj4);
+      offsetf = static_cast<float>(params(itype,jtype).offset);
+    }
+    const float r2invf = 1.0f / static_cast<float>(rsq);
+    const float r6invf = r2invf*r2invf*r2invf;
+    return static_cast<KK_FLOAT>(Kokkos::fma(r6invf, Kokkos::fma(lj3f, r6invf, -lj4f), -offsetf));
+  }
 
   const KK_FLOAT r2inv = static_cast<KK_FLOAT>(1.0) / rsq;
   const KK_FLOAT r6inv = r2inv*r2inv*r2inv;
@@ -208,6 +259,14 @@ template<class DeviceType>
 void PairLJCutKokkos<DeviceType>::init_style()
 {
   PairLJCut::init_style();
+
+  // sanity check: report which optimizations are active
+  // (memory optimization only takes effect with a single atom type)
+  if ((lj_mem_flag || lj_float_flag || lj_unroll_flag) && comm->me == 0)
+    utils::logmesg(lmp, "KOKKOS OPT pair lj/cut/kk ({}): memory(single-type)={}{} precision(float)={} unroll={}\n",
+                   (execution_space == Device) ? "device" : "host",
+                   lj_mem_flag, (lj_mem_flag && atom->ntypes != 1) ? " [INACTIVE: ntypes > 1]" : "",
+                   lj_float_flag, lj_unroll_flag);
 
   // error if rRESPA with inner levels
 

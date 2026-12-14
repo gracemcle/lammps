@@ -97,6 +97,28 @@ class PairLJCutKokkos : public PairLJCut {
   int neighflag;
   int nlocal,nall,eflag,vflag;
 
+  // OPTIMIZATION (reduced precision), enabled with LMP_KK_LJ_FLOAT=1:
+  // evaluate the per-pair LJ force/energy math (1/r^2, r^-6, polynomial)
+  // in FP32 instead of KK_FLOAT. Positions, rsq and force accumulation stay
+  // in KK_FLOAT/KK_ACC_FLOAT, so only the per-pair kernel arithmetic is
+  // reduced (mixed precision, avoids FP64 division in the inner loop).
+  int lj_float_flag;
+
+ public:
+  // OPTIMIZATION (memory), enabled with LMP_KK_LJ_MEM=1: when there is only
+  // one atom type, the per-neighbor random gather of type[j] (and the
+  // dependent cutoff/parameter lookups) is skipped: jtype = itype.
+  // Has no effect when ntypes > 1.
+  int lj_mem_flag;
+  int lj_single_type;   // lj_mem_flag && ntypes == 1, set in compute()
+
+  // OPTIMIZATION (loop unrolling), enabled with LMP_KK_LJ_UNROLL=1: neighbor
+  // loops of PairComputeFunctor processed in unrolled chunks of
+  // PairKokkosOptTraits<>::unroll neighbors (range and team/vector paths).
+  int lj_unroll_flag;
+
+ protected:
+
   void allocate() override;
   friend struct PairComputeFunctor<PairLJCutKokkos,FULL,true,0>;
   friend struct PairComputeFunctor<PairLJCutKokkos,FULL,true,1>;
@@ -112,6 +134,13 @@ class PairLJCutKokkos : public PairLJCut {
   friend EV_FLOAT pair_compute_neighlist<PairLJCutKokkos,HALFTHREAD>(PairLJCutKokkos*,NeighListKokkos<DeviceType>*);
   friend EV_FLOAT pair_compute<PairLJCutKokkos>(PairLJCutKokkos*,NeighListKokkos<DeviceType>*);
   friend void pair_virial_fdotr_compute<PairLJCutKokkos>(PairLJCutKokkos*);
+};
+
+// enable the optional PairComputeFunctor optimization hooks for lj/cut/kk
+template<class DeviceType>
+struct PairKokkosOptTraits<PairLJCutKokkos<DeviceType>> {
+  static constexpr bool enabled = true;
+  static constexpr int unroll = 4;
 };
 
 }

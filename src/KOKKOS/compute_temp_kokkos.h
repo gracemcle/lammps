@@ -28,7 +28,9 @@ ComputeStyle(temp/kk/host,ComputeTempKokkos<LMPHostType>);
 
 namespace LAMMPS_NS {
 
-template<int RMASS>
+// OPT == 0: original kernel. OPT != 0: optimized kernel, OPT = 4 | COALESCED | UNROLL<<1
+// (env LMP_KK_TEMP_COALESCED / LMP_KK_TEMP_UNROLL; LMP_KK_TEMP_FLOAT is a runtime flag)
+template<int RMASS, int OPT = 0>
 struct TagComputeTempScalar{};
 
 template<int RMASS>
@@ -67,10 +69,12 @@ class ComputeTempKokkos : public ComputeTemp {
   double compute_scalar() override;
   void compute_vector() override;
 
-  template<int RMASS>
+  template<int RMASS, int OPT>
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator()(TagComputeTempScalar<RMASS>, const int&, CTEMP&) const;
+  void operator()(TagComputeTempScalar<RMASS,OPT>, const int&, CTEMP&) const;
+
+  static constexpr int TEMP_UNROLL = 4;   // atoms per work item when unrolled
 
   template<int RMASS>
 // NOLINTNEXTLINE
@@ -83,6 +87,12 @@ class ComputeTempKokkos : public ComputeTemp {
   typename AT::t_kkfloat_1d_randomread mass;
   typename AT::t_int_1d_randomread type;
   typename AT::t_int_1d_randomread mask;
+
+  int coalesced_flag;  // env LMP_KK_TEMP_COALESCED (memory coalescing)
+  int float_flag;      // env LMP_KK_TEMP_FLOAT     (reduced precision)
+  int unroll_flag;     // env LMP_KK_TEMP_UNROLL    (loop unrolling)
+  int nlocal_kk;       // atoms to reduce (optimized kernel)
+  int nwork_kk;        // work items of the optimized kernel
 };
 
 }    // namespace LAMMPS_NS

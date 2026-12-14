@@ -117,10 +117,14 @@ void NBinKokkos<DeviceType>::bin_atoms()
     bboxlo_[0] = bboxlo[0]; bboxlo_[1] = bboxlo[1]; bboxlo_[2] = bboxlo[2];
     bboxhi_[0] = bboxhi[0]; bboxhi_[1] = bboxhi[1]; bboxhi_[2] = bboxhi[2];
 
+    opt_unroll = kk_envflag("LMP_KK_BIN_UNROLL");
+    bin_nitems = atom->nlocal+atom->nghost;
+    bin_nwork = opt_unroll ? (bin_nitems + LMP_KK_UNROLL - 1) / LMP_KK_UNROLL : bin_nitems;
+
     copymode = 1;
     NPairKokkosBinAtomsFunctor<DeviceType> f(*this);
 
-    Kokkos::parallel_for(atom->nlocal+atom->nghost, f);
+    Kokkos::parallel_for(bin_nwork, f);
     copymode = 0;
 
     Kokkos::deep_copy(h_resize, d_resize);
@@ -138,10 +142,27 @@ void NBinKokkos<DeviceType>::bin_atoms()
 
       auto d_bincount = k_bincount.view<DeviceType>();
       int max_bincount = 0;
-      Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0,mbins),
-        LAMMPS_LAMBDA(const int i, int &max_val) {
-          max_val = MAX(max_val,d_bincount[i]);
-        },Kokkos::Max<int>(max_bincount));
+      if (opt_unroll) {
+
+        // OPTIMIZATION (LMP_KK_BIN_UNROLL): LMP_KK_UNROLL bins per work item,
+        // strided by nwork so that reads stay coalesced
+
+        const int nwork = (mbins + LMP_KK_UNROLL - 1) / LMP_KK_UNROLL;
+        const int nbins_total = mbins;
+        Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0,nwork),
+          LAMMPS_LAMBDA(const int w, int &max_val) {
+            LMP_KK_PRAGMA_UNROLL
+            for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+              const int i = w + u*nwork;
+              if (i < nbins_total) max_val = MAX(max_val,d_bincount[i]);
+            }
+          },Kokkos::Max<int>(max_bincount));
+      } else {
+        Kokkos::parallel_reduce(Kokkos::RangePolicy<DeviceType>(0,mbins),
+          LAMMPS_LAMBDA(const int i, int &max_val) {
+            max_val = MAX(max_val,d_bincount[i]);
+          },Kokkos::Max<int>(max_bincount));
+      }
 
       // grow to the true maximum occupancy plus ~10% headroom (at least 16)
       // so small density fluctuations on later steps do not immediately

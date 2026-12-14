@@ -57,6 +57,28 @@ namespace LAMMPS_NS {
   };
 }
 
+// runtime optimization switches (memory / precision / unrolling) for the
+// KOKKOS kernels in comm, domain, neighbor and atom-vec code:
+// kk_envflag("LMP_KK_xxx") is 1 if the environment variable is a non-zero integer
+
+#include <cstdlib>
+
+namespace LAMMPS_NS {
+  inline int kk_envflag(const char *name) {
+    const char *env = std::getenv(name);
+    return (env && std::atoi(env) != 0) ? 1 : 0;
+  }
+}
+
+// number of elements per work item for the "unroll" switches
+#define LMP_KK_UNROLL 4
+
+#if defined(__CUDA_ARCH__) || defined(__NVCOMPILER) || defined(__HIP_DEVICE_COMPILE__)
+#define LMP_KK_PRAGMA_UNROLL _Pragma("unroll")
+#else
+#define LMP_KK_PRAGMA_UNROLL
+#endif
+
 namespace Kokkos {
   static auto NoInit = [](std::string const& label) {
     return Kokkos::view_alloc(Kokkos::WithoutInitializing, label);

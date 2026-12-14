@@ -50,6 +50,29 @@ struct DoCoul<1> {
   typedef CoulTag type;
 };
 
+// Opt-in hooks for per-style kernel optimizations of PairComputeFunctor.
+// Disabled by default; a pair style enables them by specializing this
+// trait (see pair_lj_cut_kokkos.h) and providing the members
+//   int lj_single_type;  // skip per-neighbor type gather (ntypes == 1)
+//   int lj_unroll_flag;  // unrolled neighbor loops
+template<class PairStyle>
+struct PairKokkosOptTraits {
+  static constexpr bool enabled = false;
+  static constexpr int unroll = 1;
+};
+
+#if defined(__CUDA_ARCH__) || defined(__NVCOMPILER) || defined(__HIP_DEVICE_COMPILE__)
+#define LMP_KK_PAIR_PRAGMA_UNROLL _Pragma("unroll")
+#else
+#define LMP_KK_PAIR_PRAGMA_UNROLL
+#endif
+
+#if defined(KOKKOS_ENABLE_HIP)
+#define LMP_KK_PAIR_MIN_LANES 64
+#else
+#define LMP_KK_PAIR_MIN_LANES 32
+#endif
+
 
 //Specialisation for Neighborlist types Half, HalfThread, Full
 template <class PairStyle, int NEIGHFLAG, bool STACKPARAMS, int ZEROFLAG = 0, class Specialisation = void>
@@ -107,6 +130,41 @@ struct PairComputeFunctor  {
     return j >> SBBITS & 3;
   }
 
+  // OPTIMIZATION hook (memory): with a single atom type every jtype equals
+  // itype, so the random per-neighbor gather of type[j] can be skipped.
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION int opt_jtype(const int& j, const int& itype) const {
+    if constexpr (PairKokkosOptTraits<PairStyle>::enabled) {
+      if (c.lj_single_type) return itype;
+    }
+    return c.type(j);
+  }
+
+  // OPTIMIZATION hook (unrolling) for the ThreadVectorRange neighbor loops:
+  // lane k handles neighbors k, k+nchunk, ..., (UNROLL of them) in a fully
+  // unrolled loop. nchunk is kept >= min(jnum, lanes) so no lanes idle.
+  template<int UNROLL, class Reducer, class Body>
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void vector_reduce_opt(const typename Kokkos::TeamPolicy<device_type>::member_type& team,
+                         const int jnum, const Body& body, Reducer& result) const {
+    if constexpr (UNROLL > 1) {
+      int nchunk = (jnum + UNROLL - 1) / UNROLL;
+      const int minlanes = jnum < LMP_KK_PAIR_MIN_LANES ? jnum : LMP_KK_PAIR_MIN_LANES;
+      if (nchunk < minlanes) nchunk = minlanes;
+      Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team,nchunk),
+        [&] (const int k, Reducer& tmp) {
+          LMP_KK_PAIR_PRAGMA_UNROLL
+          for (int u = 0; u < UNROLL; ++u) {
+            const int jj = k + u*nchunk;
+            if (jj < jnum) body(jj,tmp);
+          }
+        },result);
+    } else {
+      Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team,jnum),body,result);
+    }
+  }
+
   void contribute() {
     int need_dup = std::is_same_v<DUP,Kokkos::Experimental::ScatterDuplicated>;
 
@@ -124,7 +182,7 @@ struct PairComputeFunctor  {
   // Loop over neighbors of one atom without coulomb interaction
   // This function is called in parallel
 
-  template<int EVFLAG, int NEWTON_PAIR>
+  template<int EVFLAG, int NEWTON_PAIR, int UNROLL = 1>
   KOKKOS_FUNCTION
   EV_FLOAT compute_item(const int& ii,
                         const NeighListKokkos<device_type> &list, const NoCoulTag&) const {
@@ -151,14 +209,14 @@ struct PairComputeFunctor  {
       f(i,2) = 0;
     }
 
-    for (int jj = 0; jj < jnum; jj++) {
+    auto pair_body = [&] (const int jj) {
       int j = neighbors_i(jj);
       const KK_FLOAT factor_lj = c.special_lj[sbmask(j)];
       j &= NEIGHMASK;
       const KK_FLOAT delx = xtmp - c.x(j,0);
       const KK_FLOAT dely = ytmp - c.x(j,1);
       const KK_FLOAT delz = ztmp - c.x(j,2);
-      const int jtype = c.type(j);
+      const int jtype = opt_jtype(j,itype);
       const KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
 
       if (rsq < static_cast<KK_FLOAT>(STACKPARAMS?c.m_cutsq[itype][jtype]:c.d_cutsq(itype,jtype))) {
@@ -187,6 +245,19 @@ struct PairComputeFunctor  {
         }
       }
 
+    };
+
+    if constexpr (UNROLL > 1) {
+      // OPTIMIZATION (unrolling): full chunks of UNROLL neighbors without
+      // bounds checks, so the gathers of a chunk can be issued together
+      int jj = 0;
+      for (; jj + UNROLL <= jnum; jj += UNROLL) {
+        LMP_KK_PAIR_PRAGMA_UNROLL
+        for (int u = 0; u < UNROLL; ++u) pair_body(jj+u);
+      }
+      for (; jj < jnum; jj++) pair_body(jj);
+    } else {
+      for (int jj = 0; jj < jnum; jj++) pair_body(jj);
     }
 
     a_f(i,0) += static_cast<KK_ACC_FLOAT>(fxtmp);
@@ -289,6 +360,7 @@ struct PairComputeFunctor  {
   // Loop over neighbors of one atom without coulomb interaction
   // This function is called in parallel
 
+  template<int UNROLL = 1>
   KOKKOS_FUNCTION
   void compute_item_team(typename Kokkos::TeamPolicy<device_type>::member_type team,
                          const NeighListKokkos<device_type> &list, const NoCoulTag&) const {
@@ -319,8 +391,7 @@ struct PairComputeFunctor  {
 
       t_scalar3<KK_FLOAT> fsum;
 
-      Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team,jnum),
-        [&] (const int jj, t_scalar3<KK_FLOAT>& ftmp) {
+      auto vec_body = [&] (const int jj, t_scalar3<KK_FLOAT>& ftmp) {
 
         int j = neighbors_i(jj);
         const KK_FLOAT factor_lj = c.special_lj[sbmask(j)];
@@ -328,7 +399,7 @@ struct PairComputeFunctor  {
         const KK_FLOAT delx = xtmp - c.x(j,0);
         const KK_FLOAT dely = ytmp - c.x(j,1);
         const KK_FLOAT delz = ztmp - c.x(j,2);
-        const int jtype = c.type(j);
+        const int jtype = opt_jtype(j,itype);
         const KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
 
         if (rsq < static_cast<KK_FLOAT>(STACKPARAMS?c.m_cutsq[itype][jtype]:c.d_cutsq(itype,jtype))) {
@@ -350,7 +421,8 @@ struct PairComputeFunctor  {
           }
         }
 
-      },fsum);
+      };
+      vector_reduce_opt<UNROLL>(team,jnum,vec_body,fsum);
 
       Kokkos::single(Kokkos::PerThread(team), [&] () {
         a_f(i,0) += static_cast<KK_ACC_FLOAT>(fsum.x);
@@ -447,6 +519,7 @@ struct PairComputeFunctor  {
   // Loop over neighbors of one atom without coulomb interaction
   // This function is called in parallel
 
+  template<int UNROLL = 1>
   KOKKOS_FUNCTION
   EV_FLOAT compute_item_team_ev(typename Kokkos::TeamPolicy<device_type>::member_type team,
                                 const NeighListKokkos<device_type> &list, const NoCoulTag&) const {
@@ -482,8 +555,7 @@ struct PairComputeFunctor  {
 
       FEV_FLOAT fev;
 
-      Kokkos::parallel_reduce(Kokkos::ThreadVectorRange(team,jnum),
-        [&] (const int jj, FEV_FLOAT& fev_tmp) {
+      auto vec_body = [&] (const int jj, FEV_FLOAT& fev_tmp) {
 
         int j = neighbors_i(jj);
         const KK_FLOAT factor_lj = c.special_lj[sbmask(j)];
@@ -491,7 +563,7 @@ struct PairComputeFunctor  {
         const KK_FLOAT delx = xtmp - c.x(j,0);
         const KK_FLOAT dely = ytmp - c.x(j,1);
         const KK_FLOAT delz = ztmp - c.x(j,2);
-        const int jtype = c.type(j);
+        const int jtype = opt_jtype(j,itype);
         const KK_FLOAT rsq = delx*delx + dely*dely + delz*delz;
 
         if (rsq < static_cast<KK_FLOAT>(STACKPARAMS?c.m_cutsq[itype][jtype]:c.d_cutsq(itype,jtype))) {
@@ -557,7 +629,8 @@ struct PairComputeFunctor  {
             }
           }
         }
-      },fev);
+      };
+      vector_reduce_opt<UNROLL>(team,jnum,vec_body,fev);
 
       Kokkos::single(Kokkos::PerThread(team), [&] () {
         for (int n = 0; n < 3; n++)
@@ -819,6 +892,14 @@ struct PairComputeFunctor  {
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const int i) const {
+    if constexpr (PairKokkosOptTraits<PairStyle>::enabled) {
+      if (c.lj_unroll_flag) {
+        constexpr int U = PairKokkosOptTraits<PairStyle>::unroll;
+        if (c.newton_pair) compute_item<0,1,U>(i,list,NoCoulTag());
+        else compute_item<0,0,U>(i,list,NoCoulTag());
+        return;
+      }
+    }
     if (c.newton_pair) compute_item<0,1>(i,list,typename DoCoul<PairStyle::COUL_FLAG>::type());
     else compute_item<0,0>(i,list,typename DoCoul<PairStyle::COUL_FLAG>::type());
   }
@@ -826,6 +907,14 @@ struct PairComputeFunctor  {
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const int i, value_type &energy_virial) const {
+    if constexpr (PairKokkosOptTraits<PairStyle>::enabled) {
+      if (c.lj_unroll_flag) {
+        constexpr int U = PairKokkosOptTraits<PairStyle>::unroll;
+        if (c.newton_pair) energy_virial += compute_item<1,1,U>(i,list,NoCoulTag());
+        else energy_virial += compute_item<1,0,U>(i,list,NoCoulTag());
+        return;
+      }
+    }
     if (c.newton_pair)
       energy_virial += compute_item<1,1>(i,list,typename DoCoul<PairStyle::COUL_FLAG>::type());
     else
@@ -835,12 +924,24 @@ struct PairComputeFunctor  {
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const typename Kokkos::TeamPolicy<device_type>::member_type& team) const {
+    if constexpr (PairKokkosOptTraits<PairStyle>::enabled) {
+      if (c.lj_unroll_flag) {
+        compute_item_team<PairKokkosOptTraits<PairStyle>::unroll>(team,list,NoCoulTag());
+        return;
+      }
+    }
     compute_item_team(team,list,typename DoCoul<PairStyle::COUL_FLAG>::type());
   }
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void operator()(const typename Kokkos::TeamPolicy<device_type>::member_type& team, value_type &energy_virial) const {
+    if constexpr (PairKokkosOptTraits<PairStyle>::enabled) {
+      if (c.lj_unroll_flag) {
+        energy_virial += compute_item_team_ev<PairKokkosOptTraits<PairStyle>::unroll>(team,list,NoCoulTag());
+        return;
+      }
+    }
     energy_virial += compute_item_team_ev(team,list,typename DoCoul<PairStyle::COUL_FLAG>::type());
   }
 };
@@ -870,12 +971,46 @@ int GetMaxNeighs(NeighStyle* list)
   auto d_numneigh = list->d_numneigh;
   int inum = list->inum;
 
+  // OPTIMIZATION switches (precision does not apply: integer counts)
+  //  LMP_KK_MAXNEIGH_MEM:    ilist and numneigh read through read-only
+  //                          (random access) views
+  //  LMP_KK_MAXNEIGH_UNROLL: LMP_KK_UNROLL atoms per work item, strided by nwork
+
+  static const int opt_mem = kk_envflag("LMP_KK_MAXNEIGH_MEM");
+  static const int opt_unroll = kk_envflag("LMP_KK_MAXNEIGH_UNROLL");
+
   int maxneigh = 0;
-  Kokkos::parallel_reduce(inum, LAMMPS_LAMBDA(const int ii, int &maxneigh) {
-    const int i = d_ilist[ii];
-    const int num_neighs = d_numneigh[i];
-    maxneigh = MAX(maxneigh,num_neighs);
-  }, Kokkos::Max<int>(maxneigh));
+
+  if (opt_mem || opt_unroll) {
+    Kokkos::View<const int*, typename decltype(d_ilist)::array_layout,
+                 typename decltype(d_ilist)::device_type,
+                 Kokkos::MemoryTraits<Kokkos::RandomAccess>> ro_ilist = d_ilist;
+    Kokkos::View<const int*, typename decltype(d_numneigh)::array_layout,
+                 typename decltype(d_numneigh)::device_type,
+                 Kokkos::MemoryTraits<Kokkos::RandomAccess>> ro_numneigh = d_numneigh;
+
+    const int nunroll = opt_unroll ? LMP_KK_UNROLL : 1;
+    const int nwork = (inum + nunroll - 1) / nunroll;
+
+    Kokkos::parallel_reduce(nwork, LAMMPS_LAMBDA(const int w, int &maxneigh) {
+      LMP_KK_PRAGMA_UNROLL
+      for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+        if (u >= nunroll) break;
+        const int ii = w + u*nwork;
+        if (ii < inum) {
+          const int i = ro_ilist[ii];
+          const int num_neighs = ro_numneigh[i];
+          maxneigh = MAX(maxneigh,num_neighs);
+        }
+      }
+    }, Kokkos::Max<int>(maxneigh));
+  } else {
+    Kokkos::parallel_reduce(inum, LAMMPS_LAMBDA(const int ii, int &maxneigh) {
+      const int i = d_ilist[ii];
+      const int num_neighs = d_numneigh[i];
+      maxneigh = MAX(maxneigh,num_neighs);
+    }, Kokkos::Max<int>(maxneigh));
+  }
 
   if (maxneigh < 0) maxneigh = 0;
 

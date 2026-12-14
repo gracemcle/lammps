@@ -61,6 +61,15 @@ class NBinKokkos : public NBinStandard {
   int includegroup_nfirst;    // # of owned atoms in the include group
   int includegroup_nlocal;    // # of owned atoms
 
+  // OPTIMIZATION switch LMP_KK_BIN_UNROLL for binatomsItem() and the
+  // overflow max-reduce: LMP_KK_UNROLL atoms (bins) per work item, strided by
+  // bin_nwork.  No memory switch (x(i,:) is read once already) and no
+  // precision switch (the bin index must match the FP64 one of the neighbor
+  // list build).
+  int opt_unroll = 0;
+  int bin_nitems = 0;
+  int bin_nwork = 0;
+
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
   void binatomsItem(const int &i) const;
@@ -148,8 +157,13 @@ struct NPairKokkosBinAtomsFunctor {
   NPairKokkosBinAtomsFunctor(const NBinKokkos<DeviceType> &_c): c(_c) {};
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (const int & i) const {
-    c.binatomsItem(i);
+  void operator() (const int & w) const {
+    if (!c.opt_unroll) { c.binatomsItem(w); return; }
+    LMP_KK_PRAGMA_UNROLL
+    for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+      const int i = w + u*c.bin_nwork;
+      if (i < c.bin_nitems) c.binatomsItem(i);
+    }
   }
 };
 

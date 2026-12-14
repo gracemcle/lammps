@@ -623,6 +623,14 @@ struct AtomVecKokkos_PackCommSelfFused {
   double _xprd,_yprd,_zprd,_xy,_xz,_yz;
   uint64_t _datamask;
 
+  // OPTIMIZATION switches (LMP_KK_PACKCOMM_MEM / _UNROLL), all 0 = original kernel
+  //  memory:    (x-only comm) one work element per (atom,dim) component so each
+  //             store instruction to the [n][3] x array is contiguous
+  //  unroll:    LMP_KK_UNROLL elements per work item, strided by _nwork
+  // no precision switch: the only arithmetic is the periodic shift, and the
+  // ghost copy must be an exact image of its owner
+  int _opt_mem,_opt_unroll,_n,_nwork;
+
   AtomVecKokkos_PackCommSelfFused(
       const AtomKokkos* atomKK,
       const typename DAT::tdual_int_2d_lr &list,
@@ -648,11 +656,79 @@ struct AtomVecKokkos_PackCommSelfFused {
       _sendnum_scan(sendnum_scan.view<DeviceType>()),
       _g2l(g2l.view<DeviceType>()),
       _xprd(xprd),_yprd(yprd),_zprd(zprd),
-      _xy(xy),_xz(xz),_yz(yz),_datamask(datamask) {};
+      _xy(xy),_xz(xz),_yz(yz),_datamask(datamask),_n(0),_nwork(0) {
+    _opt_mem = kk_envflag("LMP_KK_PACKCOMM_MEM") && DEFAULT;
+    _opt_unroll = kk_envflag("LMP_KK_PACKCOMM_UNROLL");
+  };
+
+  // launch over n atoms, with the work decomposition of the active switches
+  void launch(const int n) {
+    _n = n;
+    const int nelem = _opt_mem ? 3*n : n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    _nwork = (nelem + nunroll - 1) / nunroll;
+    Kokkos::parallel_for((_opt_mem || _opt_unroll) ? _nwork : n, *this);
+  }
+
+  // periodic shift term p*prd, as in the original kernel
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  KK_FLOAT term(const double p, const double prd) const {
+    return static_cast<KK_FLOAT>(p*prd);
+  }
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (const int& ii) const {
+  void operator() (const int& w) const {
+    if (!_opt_mem && !_opt_unroll) { item(w); return; }
+    const int nelem = _opt_mem ? 3*_n : _n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    LMP_KK_PRAGMA_UNROLL
+    for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+      if (u >= nunroll) break;
+      const int e = w + u*_nwork;
+      if (e < nelem) {
+        if (_opt_mem) item_comp(e/3, e - 3*(e/3));
+        else item(e);
+      }
+    }
+  }
+
+  // x-only copy of one component d of atom ii (memory switch)
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item_comp(const int ii, const int d) const {
+    int iswap = 0;
+    while (ii >= _sendnum_scan[iswap]) iswap++;
+    int i = ii;
+    if (iswap > 0)
+      i = ii - _sendnum_scan[iswap-1];
+
+    const int _nfirst = _firstrecv[iswap];
+    const int nlocal = _firstrecv[0];
+
+    int j = _list(iswap,i);
+    if (j >= nlocal)
+      j = _g2l(j-nlocal);
+
+    if (_pbc_flag(ii) == 0) {
+      _x(i+_nfirst,d) = _x(j,d);
+    } else if (TRICLINIC == 0) {
+      const double prd = (d == 0) ? _xprd : ((d == 1) ? _yprd : _zprd);
+      _x(i+_nfirst,d) = _x(j,d) + term(_pbc(ii,d),prd);
+    } else if (d == 0) {
+      _x(i+_nfirst,0) = _x(j,0) + term(_pbc(ii,0),_xprd) + term(_pbc(ii,5),_xy) + term(_pbc(ii,4),_xz);
+    } else if (d == 1) {
+      _x(i+_nfirst,1) = _x(j,1) + term(_pbc(ii,1),_yprd) + term(_pbc(ii,3),_yz);
+    } else {
+      _x(i+_nfirst,2) = _x(j,2) + term(_pbc(ii,2),_zprd);
+    }
+  }
+
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item(const int ii) const {
 
     int iswap = 0;
     while (ii >= _sendnum_scan[iswap]) iswap++;
@@ -673,13 +749,13 @@ struct AtomVecKokkos_PackCommSelfFused {
       _x(i+_nfirst,2) = _x(j,2);
     } else {
       if (TRICLINIC == 0) {
-        _x(i+_nfirst,0) = _x(j,0) + static_cast<KK_FLOAT>(_pbc(ii,0)*_xprd);
-        _x(i+_nfirst,1) = _x(j,1) + static_cast<KK_FLOAT>(_pbc(ii,1)*_yprd);
-        _x(i+_nfirst,2) = _x(j,2) + static_cast<KK_FLOAT>(_pbc(ii,2)*_zprd);
+        _x(i+_nfirst,0) = _x(j,0) + term(_pbc(ii,0),_xprd);
+        _x(i+_nfirst,1) = _x(j,1) + term(_pbc(ii,1),_yprd);
+        _x(i+_nfirst,2) = _x(j,2) + term(_pbc(ii,2),_zprd);
       } else {
-        _x(i+_nfirst,0) = _x(j,0) + static_cast<KK_FLOAT>(_pbc(ii,0)*_xprd) + static_cast<KK_FLOAT>(_pbc(ii,5)*_xy) + static_cast<KK_FLOAT>(_pbc(ii,4)*_xz);
-        _x(i+_nfirst,1) = _x(j,1) + static_cast<KK_FLOAT>(_pbc(ii,1)*_yprd) + static_cast<KK_FLOAT>(_pbc(ii,3)*_yz);
-        _x(i+_nfirst,2) = _x(j,2) + static_cast<KK_FLOAT>(_pbc(ii,2)*_zprd);
+        _x(i+_nfirst,0) = _x(j,0) + term(_pbc(ii,0),_xprd) + term(_pbc(ii,5),_xy) + term(_pbc(ii,4),_xz);
+        _x(i+_nfirst,1) = _x(j,1) + term(_pbc(ii,1),_yprd) + term(_pbc(ii,3),_yz);
+        _x(i+_nfirst,2) = _x(j,2) + term(_pbc(ii,2),_zprd);
       }
     }
 
@@ -731,24 +807,24 @@ int AtomVecKokkos::pack_comm_self_fused_kokkos(const int &n,
         struct AtomVecKokkos_PackCommSelfFused<LMPHostType,1,1> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         struct AtomVecKokkos_PackCommSelfFused<LMPHostType,1,0> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     } else {
       if (comm_x_only) {
         struct AtomVecKokkos_PackCommSelfFused<LMPHostType,0,1> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         struct AtomVecKokkos_PackCommSelfFused<LMPHostType,0,0> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     }
     atomKK->modified(HostKK,datamask_comm);
@@ -759,24 +835,24 @@ int AtomVecKokkos::pack_comm_self_fused_kokkos(const int &n,
         struct AtomVecKokkos_PackCommSelfFused<LMPDeviceType,1,1> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         struct AtomVecKokkos_PackCommSelfFused<LMPDeviceType,1,0> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     } else {
       if (comm_x_only) {
         struct AtomVecKokkos_PackCommSelfFused<LMPDeviceType,0,1> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         struct AtomVecKokkos_PackCommSelfFused<LMPDeviceType,0,0> f(atomKK,list,pbc,pbc_flag,firstrecv,sendnum_scan,g2l,
           domain->xprd,domain->yprd,domain->zprd,
           domain->xy,domain->xz,domain->yz,datamask_comm);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     }
     atomKK->modified(Device,datamask_comm);
@@ -1492,6 +1568,13 @@ struct AtomVecKokkos_PackBorder {
   double _dx,_dy,_dz;
   uint64_t _datamask;
 
+  // OPTIMIZATION switches (LMP_KK_PACKBORDER_MEM / _UNROLL; precision does
+  // not apply: the buffer carries FP64 coordinates)
+  //  memory: (default atom data) one work element per buffer column
+  //          (x,y,z,tag,type,mask), so the row-major buffer is written coalesced
+  //  unroll: LMP_KK_UNROLL elements per work item, strided by _nwork
+  int _opt_mem,_opt_unroll,_n,_nwork;
+
   AtomVecKokkos_PackBorder(
     const AtomKokkos* atomKK,
     const typename AT::t_double_2d_lr &buf,
@@ -1515,11 +1598,59 @@ struct AtomVecKokkos_PackBorder {
       _uChem(atomKK->k_uChem.view<DeviceType>()),
       _uCG(atomKK->k_uCG.view<DeviceType>()),
       _uCGnew(atomKK->k_uCGnew.view<DeviceType>()),
-      _dx(dx),_dy(dy),_dz(dz),_datamask(datamask) {}
+      _dx(dx),_dy(dy),_dz(dz),_datamask(datamask),_n(0),_nwork(0) {
+    _opt_mem = kk_envflag("LMP_KK_PACKBORDER_MEM") && DEFAULT;
+    _opt_unroll = kk_envflag("LMP_KK_PACKBORDER_UNROLL");
+  }
+
+  // launch over n border atoms
+  void launch(const int n) {
+    _n = n;
+    const int nelem = _opt_mem ? 6*n : n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    _nwork = (nelem + nunroll - 1) / nunroll;
+    Kokkos::parallel_for((_opt_mem || _opt_unroll) ? _nwork : n, *this);
+  }
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (const int& i) const {
+  void operator() (const int& w) const {
+    if (!_opt_mem && !_opt_unroll) { item(w); return; }
+    const int nelem = _opt_mem ? 6*_n : _n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    LMP_KK_PRAGMA_UNROLL
+    for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+      if (u >= nunroll) break;
+      const int e = w + u*_nwork;
+      if (e < nelem) {
+        if (_opt_mem) item_col(e/6, e - 6*(e/6));
+        else item(e);
+      }
+    }
+  }
+
+  // one buffer column c of border atom i (default atom data only)
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item_col(const int i, const int c) const {
+    const int j = _list(i);
+    if (c < 3) {
+      double xc = static_cast<double>(_x(j,c));
+      if (PBC_FLAG != 0) xc += (c == 0) ? _dx : ((c == 1) ? _dy : _dz);
+      _buf(i,c) = xc;
+    } else if (c == 3) {
+      _buf(i,3) = d_ubuf(_tag(j)).d;
+    } else if (c == 4) {
+      _buf(i,4) = d_ubuf(_type(j)).d;
+    } else {
+      _buf(i,5) = d_ubuf(_mask(j)).d;
+    }
+  }
+
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item(const int i) const {
     const int j = _list(i);
     int m = 0;
     if constexpr (PBC_FLAG == 0) {
@@ -1604,24 +1735,24 @@ int AtomVecKokkos::pack_border_kokkos(int n, DAT::tdual_int_1d k_sendlist,
         AtomVecKokkos_PackBorder<LMPHostType,1,1> f(
           atomKK,buf.view_host(), k_sendlist.view_host(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         AtomVecKokkos_PackBorder<LMPHostType,1,0> f(
           atomKK,buf.view_host(), k_sendlist.view_host(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     } else {
       if (!nborder) {
         AtomVecKokkos_PackBorder<LMPDeviceType,1,1> f(
           atomKK,buf.view_device(), k_sendlist.view_device(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         AtomVecKokkos_PackBorder<LMPDeviceType,1,0> f(
           atomKK,buf.view_device(), k_sendlist.view_device(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     }
   } else {
@@ -1631,24 +1762,24 @@ int AtomVecKokkos::pack_border_kokkos(int n, DAT::tdual_int_1d k_sendlist,
         AtomVecKokkos_PackBorder<LMPHostType,0,1> f(
           atomKK,buf.view_host(), k_sendlist.view_host(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         AtomVecKokkos_PackBorder<LMPHostType,0,0> f(
           atomKK,buf.view_host(), k_sendlist.view_host(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     } else {
       if (!nborder) {
         AtomVecKokkos_PackBorder<LMPDeviceType,0,1> f(
           atomKK,buf.view_device(), k_sendlist.view_device(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       } else {
         AtomVecKokkos_PackBorder<LMPDeviceType,0,0> f(
           atomKK,buf.view_device(), k_sendlist.view_device(),
           dx,dy,dz,datamask_border);
-        Kokkos::parallel_for(n,f);
+        f.launch(n);
       }
     }
   }
@@ -1680,6 +1811,13 @@ struct AtomVecKokkos_UnpackBorder {
   int _first;
   uint64_t _datamask;
 
+  // OPTIMIZATION switches (LMP_KK_UNPACKBORDER_MEM / _UNROLL)
+  //  memory:    (default atom data) one work element per buffer column
+  //             (x,y,z,tag,type,mask): coalesced reads of the row-major buffer
+  //  unroll:    LMP_KK_UNROLL elements per work item, strided by _nwork
+  // no precision switch: the kernel only copies data, there is no arithmetic
+  int _opt_mem,_opt_unroll,_n,_nwork;
+
   AtomVecKokkos_UnpackBorder(
     const AtomKokkos* atomKK,
     const typename AT::t_double_2d_lr_const &buf,
@@ -1701,12 +1839,56 @@ struct AtomVecKokkos_UnpackBorder {
     _uChem(atomKK->k_uChem.view<DeviceType>()),
     _uCG(atomKK->k_uCG.view<DeviceType>()),
     _uCGnew(atomKK->k_uCGnew.view<DeviceType>()),
-    _first(first),_datamask(datamask) {
+    _first(first),_datamask(datamask),_n(0),_nwork(0) {
+    _opt_mem = kk_envflag("LMP_KK_UNPACKBORDER_MEM") && DEFAULT;
+    _opt_unroll = kk_envflag("LMP_KK_UNPACKBORDER_UNROLL");
   };
+
+  // launch over n received atoms
+  void launch(const int n) {
+    _n = n;
+    const int nelem = _opt_mem ? 6*n : n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    _nwork = (nelem + nunroll - 1) / nunroll;
+    Kokkos::parallel_for((_opt_mem || _opt_unroll) ? _nwork : n, *this);
+  }
 
 // NOLINTNEXTLINE
   KOKKOS_INLINE_FUNCTION
-  void operator() (const int& i) const {
+  void operator() (const int& w) const {
+    if (!_opt_mem && !_opt_unroll) { item(w); return; }
+    const int nelem = _opt_mem ? 6*_n : _n;
+    const int nunroll = _opt_unroll ? LMP_KK_UNROLL : 1;
+    LMP_KK_PRAGMA_UNROLL
+    for (int u = 0; u < LMP_KK_UNROLL; ++u) {
+      if (u >= nunroll) break;
+      const int e = w + u*_nwork;
+      if (e < nelem) {
+        if (_opt_mem) item_col(e/6, e - 6*(e/6));
+        else item(e);
+      }
+    }
+  }
+
+  // one buffer column c of received atom i (default atom data only)
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item_col(const int i, const int c) const {
+    if (c < 3) {
+      _x(i+_first,c) = static_cast<KK_FLOAT>(_buf(i,c));
+    } else if (c == 3) {
+      _tag(i+_first) = (tagint) d_ubuf(_buf(i,3)).i;
+    } else if (c == 4) {
+      _type(i+_first) = (int) d_ubuf(_buf(i,4)).i;
+    } else {
+      _mask(i+_first) = (int) d_ubuf(_buf(i,5)).i;
+    }
+  }
+
+
+// NOLINTNEXTLINE
+  KOKKOS_INLINE_FUNCTION
+  void item(const int i) const {
     int m = 0;
     _x(i+_first,0) = static_cast<KK_FLOAT>(_buf(i,m++));
     _x(i+_first,1) = static_cast<KK_FLOAT>(_buf(i,m++));
@@ -1771,21 +1953,21 @@ void AtomVecKokkos::unpack_border_kokkos(const int &n, const int &first,
     if (!nborder) {
       struct AtomVecKokkos_UnpackBorder<LMPHostType,1>
         f(atomKK,buf.view_host(),first,datamask_border);
-      Kokkos::parallel_for(n,f);
+      f.launch(n);
     } else {
       struct AtomVecKokkos_UnpackBorder<LMPHostType,0>
         f(atomKK,buf.view_host(),first,datamask_border);
-      Kokkos::parallel_for(n,f);
+      f.launch(n);
     }
   } else {
     if (!nborder) {
       struct AtomVecKokkos_UnpackBorder<LMPDeviceType,1>
         f(atomKK,buf.view_device(),first,datamask_border);
-      Kokkos::parallel_for(n,f);
+      f.launch(n);
     } else {
       struct AtomVecKokkos_UnpackBorder<LMPDeviceType,0>
         f(atomKK,buf.view_device(),first,datamask_border);
-      Kokkos::parallel_for(n,f);
+      f.launch(n);
     }
   }
 
